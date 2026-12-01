@@ -30,21 +30,21 @@
 
 未配置 `ACCESS_PASSWORD` 时，原版匿名会话逻辑仍可工作，但 `/api/connections` 会拒绝服务。公网部署不建议保持未配置状态。
 
-### 2. 跨设备连接列表加密同步
+### 2. 跨设备连接列表与终端密码加密同步
 
-新增 `CONNECTIONS_KV` 与 `/api/connections`，用于在多台设备之间同步“历史连接列表”：
+新增 `CONNECTIONS_KV` 与 `/api/connections`，用于在多台设备之间同步“历史连接列表（含终端密码与删除状态）”：
 
 - 前端新增 `frontend/src/kv-sync.ts`；
-- 使用 `ACCESS_PASSWORD` 通过 PBKDF2 派生 AES-256-GCM 密钥；
-- PBKDF2 参数：`SHA-256`、盐 `cf-workers-webssh/kv-sync/salt/v1`、迭代 `210000`；
-- 连接列表在浏览器端加密后，才发送到 Worker；
-- Worker 只把密文写入 Cloudflare KV，不保存明文连接列表；
+- 使用 `ACCESS_PASSWORD` 通过 PBKDF2 派生 AES-256-GCM 密钥（同步外层使用盐 `cf-workers-webssh/kv-sync/salt/v1`，终端密码独立使用域分离盐 `cf-workers-webssh/history-password/salt/v2` 与 `username@host:port` AAD 绑定，迭代均为 `210000`）；
+- 连接列表和删除记录（tombstones）在浏览器端加密后，才发送到 Worker；
+- Worker 只把密文写入 Cloudflare KV，不保存明文连接列表或终端密码；
 - 密文格式为 `v1.<iv>.<ciphertext>`；
-- 页面加载时合并“本地 Local Storage + 远端 KV 解密结果”，并尽力把合并结果推送回 KV；
-- 新增、删除、保存连接、更新主机指纹时，都会 best-effort 推送同步；
+- 支持非 ASCII（含中文）`ACCESS_PASSWORD`（自动通过 `X-Access-Password-B64` UTF-8 Base64 请求头传输）；
+- 页面加载时合并“本地 Local Storage + 远端 KV 解密结果”，兼容并自动将本设备可解密的旧版 IndexedDB 终端密码升级为跨设备 `v2` 密文，仅在状态变化时推送回 KV，网络异常时不会用空列表覆盖远端数据；
+- 新增、删除、保存连接、更新主机指纹时，都会通过串行队列 best-effort 推送同步；
 - 同步失败不会阻塞本地使用，Local Storage 仍是本地事实源。
 
-> 注意：`ACCESS_PASSWORD` 既是访问密码，也是同步加密口令。修改密码后，旧 KV 密文通常无法解密，前端会忽略旧远端数据并用新密码重新推送当前本地列表。
+> 注意：`ACCESS_PASSWORD` 既是访问密码，也是同步与终端密码加密口令。修改密码后，旧 KV 密文与旧 `v2` 终端密码将无法解密，前端会保留本地元数据并在重新输入密码连接后用新密码重新加密同步。
 
 ### 3. 保留原版完整能力
 
@@ -56,7 +56,7 @@
 - 内置实时进程管理；
 - 支持 SSH password、单密码提示 keyboard-interactive、Ed25519 / RSA / ECDSA 未加密 OpenSSH 私钥；
 - 首次连接显示主机 SHA-256 指纹，确认后才发送凭据；
-- 历史密码使用 AES-256-GCM 加密，密钥保存在 IndexedDB；
+- 配置 `ACCESS_PASSWORD` 时终端历史密码使用跨设备可解密的 AES-256-GCM（`v2`）加密同步；未配置时自动回退到浏览器 IndexedDB 本地密钥（`v1`）；私钥始终不保存；
 - 支持 UTF-8、GB18030、Big5、初始命令和分享链接；
 - 一次性会话票据、同源检查、HTTPS 强制、安全响应头和公网目标校验。
 

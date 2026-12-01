@@ -23,7 +23,6 @@ interface SFTPAttachToken {
 }
 type AuxiliaryAttachToken = SFTPAttachToken;
 const TICKET_STORAGE_KEY = 'session-ticket';
-const SFTP_ATTACH_TOKEN_TTL_MS = 10 * 60 * 1000;
 const SFTP_ATTACH_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export class SSHSessionDO implements DurableObject {
@@ -252,6 +251,15 @@ export class SSHSessionDO implements DurableObject {
     // Keep the token valid after attach so the client can auto-reconnect
     // the file manager after a transient connection drop (e.g. code 1006).
     // It is deleted in cleanup() when the main SSH session closes.
+    // Clean up any lingering zombie SFTP socket from before the drop so the
+    // reconnected client isn't rejected while waiting for TCP close detection.
+    const existingSftpSockets = this.sftpWebSocketsByMain.get(attach.mainWebSocket);
+    if (existingSftpSockets) {
+      for (const stale of [...existingSftpSockets]) {
+        this.cleanupSFTPWebSocket(stale);
+        try { stale.close(1000, 'Replaced by reconnected SFTP client'); } catch { /* already closed */ }
+      }
+    }
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -290,6 +298,13 @@ export class SSHSessionDO implements DurableObject {
     if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
     // Keep the token valid after attach so the client can auto-reconnect the process monitor.
     // It is deleted in cleanup() when the main SSH session closes.
+    const existingProcessSockets = this.processWebSocketsByMain.get(attach.mainWebSocket);
+    if (existingProcessSockets) {
+      for (const stale of [...existingProcessSockets]) {
+        this.cleanupProcessWebSocket(stale);
+        try { stale.close(1000, 'Replaced by reconnected process monitor'); } catch { /* already closed */ }
+      }
+    }
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];

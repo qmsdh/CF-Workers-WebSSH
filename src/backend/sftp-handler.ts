@@ -46,6 +46,7 @@ export class SFTPHandler {
   private flushing = false;
   private ready = false;
   private disposed = false;
+  private initialCwd = '/';
   private activeDownload: DownloadState | null = null;
   private upload: UploadState | null = null;
 
@@ -69,6 +70,7 @@ export class SFTPHandler {
       this.ready = true;
       let cwd = '.';
       try { cwd = await this.client.realpath('.'); } catch { /* Listing will surface any path error. */ }
+      this.initialCwd = cwd;
       this.sendJSON({ type: 'sftp_ready', version, cwd });
       return true;
     } catch (error) {
@@ -78,7 +80,7 @@ export class SFTPHandler {
   }
 
   announceReady(): void {
-    if (this.ready) this.sendJSON({ type: 'sftp_ready', version: 3 });
+    if (this.ready) this.sendJSON({ type: 'sftp_ready', version: 3, cwd: this.initialCwd });
   }
 
   feed(data: Uint8Array): void {

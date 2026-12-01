@@ -1,10 +1,26 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { historyKey, historyLabel, normalizeHistory, upsertHistoryIfNewer, type HistoryEntry } from './history';
+import {
+  historyKey,
+  historyLabel,
+  mergeSyncedHistory,
+  normalizeHistory,
+  sanitizeDeletedHistory,
+  upsertHistoryIfNewer,
+  type DeletedHistoryMap,
+  type HistoryEntry,
+} from './history';
 import { getHistoryPasswordKey } from './history-key';
-import { fetchRemoteProfiles, pushRemoteProfiles } from './kv-sync';
-import { decryptPasswordResult, encryptPassword, isEncryptedPassword } from './password-crypto';
+import { clearSyncKeyCache, enqueueRemoteSync, fetchRemoteSync, flushPendingRemoteSync } from './kv-sync';
+import {
+  clearPortablePasswordKeyCache,
+  decryptPasswordResult,
+  derivePortablePasswordKey,
+  encryptPassword,
+  isEncryptedPassword,
+  type EncryptedPassword,
+} from './password-crypto';
 import { resolveConnectionControl, resolveConnectionPanel } from './ui-state';
 import { classifyHostKey, SSH_FINGERPRINT_RE, type HostKeyPrompt } from './host-key';
 import { FileManager, collectFileManagerElements } from './file-manager';
@@ -112,6 +128,7 @@ declare global {
 
 const PROFILE_STORAGE_KEY = 'workers-webssh.profiles.v2';
 const LEGACY_PROFILE_STORAGE_KEY = 'workers-webssh.profiles.v1';
+const DELETED_PROFILE_STORAGE_KEY = 'workers-webssh.profiles.deleted.v1';
 const HOST_KEY_STORAGE_KEY = 'workers-webssh.hostkeys.v1';
 const THEME_STORAGE_KEY = 'workers-webssh.theme';
 const LANGUAGE_STORAGE_KEY = 'workers-webssh.language';
@@ -192,6 +209,7 @@ const EVENT_LABELS: Record<string, Translation> = {
   debug: ['调试', 'debug'],
   'host-key': ['主机密钥', 'host key'],
   sftp: ['文件管理', 'files'],
+  process: ['进程管理', 'processes'],
 };
 
 const SERVER_EVENT_MESSAGES: Record<string, Translation> = {
@@ -382,6 +400,7 @@ function applyLanguage(language: Language, persist = false): void {
 }
 
 let profiles: SavedProfile[] = [];
+let deletedProfiles: DeletedHistoryMap = {};
 let hostKeys = loadHostKeys();
 let socket: WebSocket | null = null;
 let connectionState: ConnectionState = 'idle';
@@ -416,11 +435,18 @@ let fileManager: FileManager;
 let fileTree: FileTree;
 let processManager: ProcessManager;
 let sshReconnectManager: WebSocketReconnectManager | null = null;
-let reconnectParams: {
-  host: string; port: number; username: string; authMethod: string;
-  password?: string; privateKey?: string; pinnedKey?: string;
-  term: string; encoding: string;
-} | null = null;
+interface ReconnectParams {
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  password?: string;
+  privateKey?: string;
+  pinnedKey?: string;
+  term: string;
+  encoding: string;
+}
+let reconnectParams: ReconnectParams | null = null;
 
 // Network rate state. The backend sends cumulative byte counters per interface
 // per tick; we keep a per-interface baseline (counters + local clock timestamp)
@@ -604,10 +630,16 @@ function updateNetworkMetric(samples: NetworkSample[] | null, timestamp: number)
     return;
   }
 
-  // `timestamp` is in milliseconds; clamp to a tiny positive value so a
-  // pathological zero/negative delta (rare clock skew) cannot divide-by-zero
-  // or produce an infinite rate.
-  const deltaSeconds = Math.max(0.001, (timestamp - baseline.ts) / 1000);
+  // Ignore non-increasing timestamps (e.g. multiple snapshots flushed within the
+  // same millisecond or clock skew) so we never divide by 0.001s and draw a
+  // bogus multi-gigabit spike.
+  const deltaMs = timestamp - baseline.ts;
+  if (deltaMs <= 0) {
+    netBaselines.set(selected, { rx: sample.rxBytes, tx: sample.txBytes, ts: timestamp });
+    updateNetworkIfaceLabel();
+    return;
+  }
+  const deltaSeconds = Math.max(0.25, deltaMs / 1000);
   const deltaRx = Math.max(0, sample.rxBytes - baseline.rx);
   const deltaTx = Math.max(0, sample.txBytes - baseline.tx);
   const rxRate = deltaRx / deltaSeconds;
@@ -806,8 +838,80 @@ function mergeSavedProfiles(preferred: SavedProfile[], fallback: SavedProfile[])
   return normalizeHistory([...preferred, ...fallback]);
 }
 
-async function migrateLegacyProfiles(values: unknown[]): Promise<SavedProfile[]> {
+async function encryptProfilePassword(password: string, context: string): Promise<EncryptedPassword | undefined> {
+  if (accessPasswordCache) {
+    try {
+      const key = await derivePortablePasswordKey(accessPasswordCache);
+      return await encryptPassword(password, key, context, 2);
+    } catch {
+      return undefined;
+    }
+  }
   const key = await getHistoryPasswordKey();
+  if (!key) return undefined;
+  try {
+    return await encryptPassword(password, key, context, 1);
+  } catch {
+    return undefined;
+  }
+}
+
+async function decryptProfilePassword(
+  envelope: EncryptedPassword,
+  context: string,
+): Promise<{ ok: boolean; password: string; version: 1 | 2 }> {
+  if (envelope.v === 2) {
+    if (!accessPasswordCache) return { ok: false, password: '', version: 2 };
+    try {
+      const key = await derivePortablePasswordKey(accessPasswordCache);
+      const result = await decryptPasswordResult(envelope, key, context, 2);
+      return { ...result, version: 2 };
+    } catch {
+      return { ok: false, password: '', version: 2 };
+    }
+  }
+  const key = await getHistoryPasswordKey();
+  if (!key) return { ok: false, password: '', version: 1 };
+  const result = await decryptPasswordResult(envelope, key, context, 1);
+  return { ...result, version: 1 };
+}
+
+/**
+ * Seamlessly upgrades existing device-local v1 encrypted passwords to portable
+ * v2 envelopes derived from ACCESS_PASSWORD whenever this browser holds the
+ * original IndexedDB key, so previously saved passwords become usable across
+ * all devices without requiring manual re-entry.
+ */
+async function upgradeLocalPasswordsToPortable(entries: SavedProfile[]): Promise<{ entries: SavedProfile[]; changed: boolean }> {
+  if (!accessPasswordCache) return { entries, changed: false };
+  const hasV1 = entries.some((entry) => entry.authMethod === 'password' && entry.passwordEncrypted?.v === 1);
+  if (!hasV1) return { entries, changed: false };
+  const localKey = await getHistoryPasswordKey();
+  if (!localKey) return { entries, changed: false };
+  let portableKey: CryptoKey;
+  try {
+    portableKey = await derivePortablePasswordKey(accessPasswordCache);
+  } catch {
+    return { entries, changed: false };
+  }
+  let changed = false;
+  const upgraded = await Promise.all(entries.map(async (entry): Promise<SavedProfile> => {
+    if (entry.authMethod !== 'password' || entry.passwordEncrypted?.v !== 1) return entry;
+    const context = passwordContext(entry);
+    const decrypted = await decryptPasswordResult(entry.passwordEncrypted, localKey, context, 1);
+    if (!decrypted.ok) return entry;
+    try {
+      const portable = await encryptPassword(decrypted.password, portableKey, context, 2);
+      changed = true;
+      return { ...entry, passwordEncrypted: portable };
+    } catch {
+      return entry;
+    }
+  }));
+  return { entries: upgraded, changed };
+}
+
+async function migrateLegacyProfiles(values: unknown[]): Promise<SavedProfile[]> {
   const migrated = await Promise.all(values.map(async (value): Promise<SavedProfile | null> => {
     if (!isLegacySavedProfile(value)) return null;
     const profile: SavedProfile = {
@@ -825,11 +929,8 @@ async function migrateLegacyProfiles(values: unknown[]): Promise<SavedProfile[]>
     const hasStoredPassword = value.authMethod === 'password' && value.passwordBase64 !== undefined;
     const password = hasStoredPassword ? decodeLegacyPassword(value.passwordBase64!) : null;
     if (password !== null) {
-      if (key) {
-        try {
-          profile.passwordEncrypted = await encryptPassword(password, key, passwordContext(profile));
-        } catch { /* Preserve metadata and discard the reversible password below. */ }
-      }
+      const encrypted = await encryptProfilePassword(password, passwordContext(profile));
+      if (encrypted) profile.passwordEncrypted = encrypted;
     }
     return profile;
   }));
@@ -857,41 +958,92 @@ function readStoredArray(storageKey: string): StoredArray {
   }
 }
 
-async function loadProfilesWithoutLock(): Promise<SavedProfile[]> {
+function readDeletedProfiles(): DeletedHistoryMap {
+  try {
+    const raw = localStorage.getItem(DELETED_PROFILE_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeDeletedHistory(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function syncHostKeysFromProfiles(entries: SavedProfile[]): void {
+  const nextHostKeys = { ...loadHostKeys() };
+  let changed = false;
+  for (const profile of entries) {
+    if (!profile.fingerprint || !SSH_FINGERPRINT_RE.test(profile.fingerprint)) continue;
+    const key = passwordContext(profile);
+    if (nextHostKeys[key] !== profile.fingerprint) {
+      nextHostKeys[key] = profile.fingerprint;
+      changed = true;
+    }
+  }
+  hostKeys = nextHostKeys;
+  if (changed) {
+    try { localStorage.setItem(HOST_KEY_STORAGE_KEY, JSON.stringify(hostKeys)); } catch { /* Best-effort. */ }
+  }
+}
+
+function canonicalSyncDigest(entries: SavedProfile[], deleted: DeletedHistoryMap): string {
+  const sortedDeleted = Object.entries(deleted).sort(([left], [right]) => left.localeCompare(right));
+  return JSON.stringify({ profiles: entries, deleted: sortedDeleted });
+}
+
+function queueRemoteSync(entries: SavedProfile[], deleted: DeletedHistoryMap): void {
+  if (!accessPasswordCache) return;
+  void enqueueRemoteSync(accessPasswordCache, entries, deleted, () => {
+    forgetAccessPassword();
+  });
+}
+
+async function withProfileLock<T>(operation: () => T | Promise<T>): Promise<T> {
+  if (!('locks' in navigator)) return operation();
+  try {
+    return await navigator.locks.request('workers-webssh.profiles.v2', operation);
+  } catch {
+    return operation();
+  }
+}
+
+async function loadLocalProfiles(): Promise<{ profiles: SavedProfile[]; deleted: DeletedHistoryMap }> {
   const currentStorage = readStoredArray(PROFILE_STORAGE_KEY);
   let current = normalizeHistory(currentStorage.values
-      .map(sanitizeSavedProfile)
-      .filter((profile): profile is SavedProfile => profile !== null));
+    .map(sanitizeSavedProfile)
+    .filter((profile): profile is SavedProfile => profile !== null));
+  let deleted = readDeletedProfiles();
+  let shouldPersistLocal = false;
+
   const legacyStorage = readStoredArray(LEGACY_PROFILE_STORAGE_KEY);
   if (legacyStorage.present) {
     const migrated = await migrateLegacyProfiles(legacyStorage.values);
     current = mergeSavedProfiles(current, migrated);
+    shouldPersistLocal = true;
+  }
+
+  const upgraded = await upgradeLocalPasswordsToPortable(current);
+  if (upgraded.changed) {
+    current = upgraded.entries;
+    shouldPersistLocal = true;
+  }
+
+  const filtered = mergeSyncedHistory(current, deleted, [], {});
+  current = filtered.profiles;
+  deleted = filtered.deleted;
+
+  if (shouldPersistLocal) {
     try {
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(current));
+      localStorage.setItem(DELETED_PROFILE_STORAGE_KEY, JSON.stringify(deleted));
       // v1 contains reversible passwords. Once v2 metadata is durable, never keep
       // an unencrypted fallback; failed credentials intentionally become empty.
-      localStorage.removeItem(LEGACY_PROFILE_STORAGE_KEY);
+      if (legacyStorage.present) localStorage.removeItem(LEGACY_PROFILE_STORAGE_KEY);
     } catch {
       // Keep the in-memory migration result and retry cleanup on a later load.
     }
   }
 
-  // Cross-device sync: merge in whatever the KV store has, then push the
-  // merged result back so every device converges. Best-effort — a network
-  // failure or missing access password just falls back to local storage.
-  if (accessPasswordCache) {
-    const remoteRaw = await fetchRemoteProfiles(accessPasswordCache);
-    if (remoteRaw) {
-      const remote = normalizeHistory(remoteRaw
-        .map(sanitizeSavedProfile)
-        .filter((profile): profile is SavedProfile => profile !== null));
-      current = mergeSavedProfiles(current, remote);
-      try { localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(current)); } catch { /* Best-effort. */ }
-    }
-    void pushRemoteProfiles(accessPasswordCache, current);
-  }
-
-  return current;
+  return { profiles: current, deleted };
 }
 
 function loadCurrentProfiles(): SavedProfile[] {
@@ -901,21 +1053,59 @@ function loadCurrentProfiles(): SavedProfile[] {
 }
 
 async function loadProfiles(): Promise<SavedProfile[]> {
-  // Local Storage has no cross-tab transaction primitive. In browsers without
-  // Web Locks, migrate only when v2 is absent; once it exists, prefer a safe
-  // read over an unlocked merge that can lose another tab's changes.
-  if (!('locks' in navigator)) {
-    return readStoredArray(PROFILE_STORAGE_KEY).present
-      ? loadCurrentProfiles()
-      : loadProfilesWithoutLock();
+  // Keep Web Locks strictly around localStorage reads/writes, never across
+  // network fetches, so slow KV requests cannot block other tabs.
+  const local = await withProfileLock(loadLocalProfiles);
+  let current = local.profiles;
+  let deleted = local.deleted;
+
+  // Cross-device sync: merge remote KV state without ever overwriting KV on a
+  // transient network failure. Runs even in environments without Web Locks.
+  if (accessPasswordCache) {
+    const remoteResult = await fetchRemoteSync(accessPasswordCache);
+    if (remoteResult.status === 'unauthorized') {
+      forgetAccessPassword();
+    } else if (remoteResult.status === 'ok') {
+      const remoteProfiles = normalizeHistory(remoteResult.profiles
+        .map(sanitizeSavedProfile)
+        .filter((profile): profile is SavedProfile => profile !== null));
+      const remoteDeleted = sanitizeDeletedHistory(remoteResult.deleted);
+      const mergedResult = await withProfileLock(async () => {
+        const latestLocal = loadCurrentProfiles();
+        const latestDeleted = readDeletedProfiles();
+        const merged = mergeSyncedHistory(latestLocal, latestDeleted, remoteProfiles, remoteDeleted);
+        const upgraded = await upgradeLocalPasswordsToPortable(merged.profiles);
+        const finalProfiles = upgraded.entries;
+        const finalDeleted = merged.deleted;
+        try {
+          localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(finalProfiles));
+          localStorage.setItem(DELETED_PROFILE_STORAGE_KEY, JSON.stringify(finalDeleted));
+        } catch { /* Best-effort. */ }
+        return { profiles: finalProfiles, deleted: finalDeleted };
+      });
+      current = mergedResult.profiles;
+      deleted = mergedResult.deleted;
+      const remoteChanged = remoteResult.formatVersion !== 2
+        || canonicalSyncDigest(current, deleted) !== canonicalSyncDigest(remoteProfiles, remoteDeleted);
+      if (remoteChanged) queueRemoteSync(current, deleted);
+    } else if (remoteResult.status === 'empty') {
+      if (current.length > 0 || Object.keys(deleted).length > 0) {
+        queueRemoteSync(current, deleted);
+      }
+    } else if (remoteResult.status === 'decrypt_failed') {
+      // ACCESS_PASSWORD may have been rotated: only replace the undecryptable
+      // remote blob if this device actually has local entries to preserve.
+      if (current.length > 0) {
+        queueRemoteSync(current, deleted);
+      }
+    }
+    // On `status === 'error'` (offline/5xx/timeout): intentionally do NOT push,
+    // so a new device with empty localStorage can never wipe KV data.
   }
-  try {
-    return await navigator.locks.request('workers-webssh.profiles.v2', loadProfilesWithoutLock);
-  } catch {
-    // A rejected lock request must not keep the entire application hidden.
-    // Avoid an unlocked v1 migration here because it could overwrite another tab.
-    return loadCurrentProfiles();
-  }
+
+  deletedProfiles = deleted;
+  syncHostKeysFromProfiles(current);
+  return current;
 }
 
 function loadHostKeys(): Record<string, string> {
@@ -931,13 +1121,16 @@ function loadHostKeys(): Record<string, string> {
 }
 
 function persistProfileSnapshot(): boolean {
+  let localOk = false;
   try {
     localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profiles));
-    if (accessPasswordCache) void pushRemoteProfiles(accessPasswordCache, profiles);
-    return true;
+    localStorage.setItem(DELETED_PROFILE_STORAGE_KEY, JSON.stringify(deletedProfiles));
+    localOk = true;
   } catch {
-    return false;
+    localOk = false;
   }
+  queueRemoteSync(profiles, deletedProfiles);
+  return localOk;
 }
 
 async function persistHistoryMutation(mutation: HistoryMutation): Promise<HistoryMutationResult> {
@@ -947,16 +1140,28 @@ async function persistHistoryMutation(mutation: HistoryMutation): Promise<Histor
       .map(sanitizeSavedProfile)
       .filter((profile): profile is SavedProfile => profile !== null);
     const base = snapshot.present ? normalizeHistory(stored) : profiles;
+    const baseDeleted = readDeletedProfiles();
+    const nextDeleted: DeletedHistoryMap = { ...baseDeleted };
+
     if (mutation.kind === 'upsert') {
       const update = upsertHistoryIfNewer(base, mutation.profile);
       profiles = update.entries;
       if (!update.applied) return { persisted: true, applied: false };
+      const key = passwordContext(mutation.profile);
+      if (nextDeleted[key] !== undefined && mutation.profile.updatedAt > nextDeleted[key]) {
+        delete nextDeleted[key];
+      }
+      deletedProfiles = sanitizeDeletedHistory(nextDeleted);
     } else {
+      const removed = base.find((profile) => passwordContext(profile) === mutation.target);
       profiles = base.filter((profile) => passwordContext(profile) !== mutation.target);
       if (profiles.length === base.length) return { persisted: true, applied: false };
+      nextDeleted[mutation.target] = Math.max(Date.now(), removed ? removed.updatedAt : 0);
+      deletedProfiles = sanitizeDeletedHistory(nextDeleted);
     }
     if (!persistProfileSnapshot()) {
       profiles = base;
+      deletedProfiles = baseDeleted;
       return { persisted: false, applied: false };
     }
     return { persisted: true, applied: true };
@@ -992,16 +1197,19 @@ async function replaceRememberedHostKey(target: string, fingerprint: string): Pr
       .map(sanitizeSavedProfile)
       .filter((profile): profile is SavedProfile => profile !== null);
     const base = snapshot.present ? normalizeHistory(stored) : profiles;
+    const baseDeleted = readDeletedProfiles();
     const baseHostKeys = loadHostKeys();
+    const now = Date.now();
     const updated = base.map((profile) => passwordContext(profile) === target
-      ? { ...profile, fingerprint }
+      ? { ...profile, fingerprint, updatedAt: Math.max(now, profile.updatedAt + 1) }
       : profile);
     try {
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(updated));
       hostKeys = { ...baseHostKeys, [target]: fingerprint };
       if (!persistHostKeys()) throw new Error('Host key persistence failed');
       profiles = updated;
-      if (accessPasswordCache) void pushRemoteProfiles(accessPasswordCache, updated);
+      deletedProfiles = baseDeleted;
+      queueRemoteSync(updated, baseDeleted);
       return true;
     } catch {
       hostKeys = baseHostKeys;
@@ -1109,9 +1317,8 @@ function readProfileFromForm(password: string): Promise<SavedProfile> {
     updatedAt: Date.now(),
   };
   if (profile.authMethod !== 'password') return Promise.resolve(profile);
-  return getHistoryPasswordKey().then(async (key) => {
-    if (!key) return profile;
-    try { profile.passwordEncrypted = await encryptPassword(password, key, passwordContext(profile)); } catch { /* Save metadata without a password. */ }
+  return encryptProfilePassword(password, passwordContext(profile)).then((encrypted) => {
+    if (encrypted) profile.passwordEncrypted = encrypted;
     return profile;
   }).catch(() => profile);
 }
@@ -1160,8 +1367,8 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
   ui.port.value = String(profile.port);
   ui.username.value = profile.username;
   ui.initialCommand.value = profile.initialCommand;
-  ui.termType.value = profile.termType;
-  ui.encoding.value = profile.encoding;
+  setSelectValueIfValid(ui.termType, profile.termType);
+  setSelectValueIfValid(ui.encoding, profile.encoding);
   ui.fingerprint.value = profile.fingerprint || hostKeys[targetKey(profile.host, profile.port, profile.username)] || '';
   setAuthMethod(profile.authMethod);
   passwordDirty = false;
@@ -1169,11 +1376,8 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
     && Boolean(profile.passwordEncrypted);
   setState(connectionState);
   renderProfiles();
-  if (!historyPasswordLoading) return;
-  const key = await getHistoryPasswordKey();
-  const decrypted = key
-    ? await decryptPasswordResult(profile.passwordEncrypted, key, context)
-    : null;
+  if (!historyPasswordLoading || !profile.passwordEncrypted) return;
+  const decrypted = await decryptProfilePassword(profile.passwordEncrypted, context);
   if (loadGeneration !== historyPasswordLoadGeneration) return;
   historyPasswordLoading = false;
   const selectionUnchanged = ui.profileId.value === profile.id
@@ -1181,12 +1385,17 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
     && authMethod() === profile.authMethod
     && !passwordDirty;
   if (selectionUnchanged) {
-    ui.password.value = decrypted?.password ?? '';
-    if (decrypted && !decrypted.ok) {
-      toast(bilingual(
-        '历史记录中的密码无法使用此浏览器配置解密，请重新输入。',
-        'The history password could not be decrypted by this browser profile. Enter it again.',
-      ), 'error');
+    ui.password.value = decrypted.ok ? decrypted.password : '';
+    if (!decrypted.ok) {
+      toast(decrypted.version === 2
+        ? bilingual(
+          '历史记录中的密码无法使用当前访问密码解密，请重新输入。',
+          'The saved password could not be decrypted with the current access password. Enter it again.',
+        )
+        : bilingual(
+          '历史记录中的旧版密码无法在此浏览器配置解密，请重新输入一次连接以自动升级为跨设备加密。',
+          'This legacy saved password could not be decrypted by this browser profile. Enter it once and reconnect to upgrade it for cross-device sync.',
+        ), 'error');
     }
   }
   setState(connectionState);
@@ -1248,9 +1457,11 @@ async function saveConnectedProfile(): Promise<void> {
   if (targetKey() === operation.target && retained) ui.profileId.value = retained.id;
   renderProfiles();
   if (!result.applied) return;
-  toast(saved.passwordEncrypted
-    ? bilingual('连接已加入历史记录，密码已使用当前浏览器配置密钥加密。', 'Connection added to history; the password is encrypted with this browser profile\'s key.')
-    : bilingual('连接已加入此浏览器的历史记录。', 'Connection added to this browser\'s history.'));
+  toast(saved.passwordEncrypted?.v === 2
+    ? bilingual('连接已加入历史记录并加密同步（含终端密码）。', 'Connection saved and encrypted for cross-device sync (password included).')
+    : saved.passwordEncrypted
+      ? bilingual('连接已加入历史记录，密码已使用当前浏览器配置密钥加密。', 'Connection added to history; the password is encrypted with this browser profile\'s key.')
+      : bilingual('连接已加入此浏览器的历史记录。', 'Connection added to this browser\'s history.'));
 }
 
 async function deleteProfile(id: string): Promise<void> {
@@ -1389,13 +1600,20 @@ function event(message: string, category = 'session', error = false, alternate?:
   ui.eventLog.scrollTop = ui.eventLog.scrollHeight;
 }
 
+function clampTerminalSize(cols: number, rows: number): { cols: number; rows: number } {
+  const safeCols = Number.isFinite(cols) ? Math.min(1000, Math.max(10, Math.floor(cols))) : 80;
+  const safeRows = Number.isFinite(rows) ? Math.min(1000, Math.max(5, Math.floor(rows))) : 24;
+  return { cols: safeCols, rows: safeRows };
+}
+
 function fitTerminal(send = true): void {
   cancelAnimationFrame(resizeFrame);
   resizeFrame = requestAnimationFrame(() => {
     try {
       fitAddon.fit();
       if (send && socket?.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'resize', cols: terminal.cols, rows: terminal.rows }));
+        const size = clampTerminalSize(terminal.cols, terminal.rows);
+        socket.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows }));
       }
     } catch {
       // The terminal can be temporarily dimensionless during a panel drawer transition.
@@ -1490,10 +1708,13 @@ function sendHostKeyDecision(accept: boolean): void {
     accept,
     fingerprint: hostKey.fingerprint,
   }));
-  if (accept && ui.rememberHostKey.checked && currentTargetKey) {
-    currentRememberedFingerprint = hostKey.fingerprint;
-    void replaceRememberedHostKey(currentTargetKey, hostKey.fingerprint);
-    if (targetKey() === currentTargetKey) ui.fingerprint.value = hostKey.fingerprint;
+  if (accept) {
+    if (reconnectParams) reconnectParams.pinnedKey = hostKey.fingerprint;
+    if (ui.rememberHostKey.checked && currentTargetKey) {
+      currentRememberedFingerprint = hostKey.fingerprint;
+      void replaceRememberedHostKey(currentTargetKey, hostKey.fingerprint);
+      if (targetKey() === currentTargetKey) ui.fingerprint.value = hostKey.fingerprint;
+    }
   }
   event(accept
     ? hostKey.trust === 'changed'
@@ -1718,6 +1939,9 @@ function failActiveConnection(activeSocket: WebSocket | null, closeReason: strin
   pendingHistory = null;
   authorizationAbort?.abort();
   authorizationAbort = null;
+  sshReconnectManager?.reset();
+  sshReconnectManager = null;
+  reconnectParams = null;
   currentExpectedFingerprint = '';
   currentRememberedFingerprint = '';
   stopTimers();
@@ -1737,6 +1961,8 @@ const REMEMBER_PASSWORD_STORAGE_KEY = 'workers-webssh.access-password-remember';
 const REMEMBER_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 let accessPasswordCache: string | null = null;
 let accessPasswordPromise: Promise<string> | null = null;
+
+type VerifyPasswordOutcome = 'ok' | 'invalid' | 'error';
 
 interface RememberedPassword {
   password: string;
@@ -1776,17 +2002,18 @@ function clearRememberedPassword(): void {
   try { localStorage.removeItem(REMEMBER_PASSWORD_STORAGE_KEY); } catch { /* Ignore. */ }
 }
 
-/** Verifies a candidate password against the server. Never trusts a client-side check alone. */
-async function verifyAccessPassword(password: string): Promise<boolean> {
+/** Verifies a candidate password against the server. Distinguishes HTTP 401 from network/5xx errors. */
+async function verifyAccessPassword(password: string): Promise<VerifyPasswordOutcome> {
   try {
     const response = await fetch('/api/auth', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ password }),
     });
-    return response.ok;
+    if (response.ok) return 'ok';
+    return response.status === 401 ? 'invalid' : 'error';
   } catch {
-    return false;
+    return 'error';
   }
 }
 
@@ -1807,33 +2034,53 @@ async function ensureAccessPassword(): Promise<string> {
     // perfectly-usable app underneath, with no submit handler attached to
     // recover from it.
     const gate = element<HTMLElement>('login-gate');
-
-    // No ACCESS_PASSWORD configured server-side: preserve anonymous mode,
-    // never show a gate for a password that doesn't exist.
-    if (await verifyAccessPassword('')) {
-      accessPasswordCache = '';
-      gate.hidden = true;
-      return '';
-    }
+    let networkError = false;
 
     // "Remember me for 7 days" (opt-in, localStorage) is checked before the
     // tab-scoped sessionStorage copy so a still-valid 7-day grant survives a
-    // full browser restart, not just a page refresh.
+    // full browser restart, not just a page refresh. Checking cached secrets
+    // before probing anonymous mode also avoids an extra /api/auth round-trip.
     const remembered = loadRememberedPassword();
-    if (remembered !== null && await verifyAccessPassword(remembered)) {
-      accessPasswordCache = remembered;
-      gate.hidden = true;
-      return remembered;
+    if (remembered !== null) {
+      const outcome = await verifyAccessPassword(remembered);
+      if (outcome === 'ok') {
+        accessPasswordCache = remembered;
+        gate.hidden = true;
+        return remembered;
+      }
+      if (outcome === 'invalid') clearRememberedPassword();
+      else networkError = true;
     }
 
     let stored: string | null = null;
     try { stored = sessionStorage.getItem(ACCESS_PASSWORD_STORAGE_KEY); } catch { /* Storage can be disabled. */ }
-    if (stored !== null && await verifyAccessPassword(stored)) {
-      accessPasswordCache = stored;
-      gate.hidden = true;
-      return stored;
+    if (stored !== null && stored !== remembered && !networkError) {
+      const outcome = await verifyAccessPassword(stored);
+      if (outcome === 'ok') {
+        accessPasswordCache = stored;
+        gate.hidden = true;
+        return stored;
+      }
+      if (outcome === 'invalid') {
+        try { sessionStorage.removeItem(ACCESS_PASSWORD_STORAGE_KEY); } catch { /* Ignore. */ }
+      } else {
+        networkError = true;
+      }
+    } else if (stored !== null && stored === remembered && !networkError) {
+      try { sessionStorage.removeItem(ACCESS_PASSWORD_STORAGE_KEY); } catch { /* Ignore. */ }
     }
-    try { sessionStorage.removeItem(ACCESS_PASSWORD_STORAGE_KEY); } catch { /* Ignore. */ }
+
+    // No ACCESS_PASSWORD configured server-side: preserve anonymous mode,
+    // never show a gate for a password that doesn't exist.
+    if (!networkError) {
+      const anonymousOutcome = await verifyAccessPassword('');
+      if (anonymousOutcome === 'ok') {
+        accessPasswordCache = '';
+        gate.hidden = true;
+        return '';
+      }
+      if (anonymousOutcome === 'error') networkError = true;
+    }
 
     const form = element<HTMLFormElement>('login-form');
     const input = element<HTMLInputElement>('login-password');
@@ -1843,6 +2090,13 @@ async function ensureAccessPassword(): Promise<string> {
     const errorBox = element<HTMLElement>('login-error');
     const submitButton = element<HTMLButtonElement>('login-submit');
 
+    input.value = '';
+    if (networkError) {
+      errorBox.textContent = bilingual('无法连接服务器，请检查网络后重试。', 'Unable to reach the server. Check your network and try again.');
+      errorBox.hidden = false;
+    } else {
+      errorBox.hidden = true;
+    }
     gate.hidden = false;
     requestAnimationFrame(() => input.focus());
 
@@ -1852,18 +2106,23 @@ async function ensureAccessPassword(): Promise<string> {
         const candidate = input.value;
         errorBox.hidden = true;
         submitButton.disabled = true;
-        void verifyAccessPassword(candidate).then((ok) => {
+        void verifyAccessPassword(candidate).then((outcome) => {
           submitButton.disabled = false;
-          if (ok) {
+          if (outcome === 'ok') {
             form.removeEventListener('submit', handleSubmit);
+            input.value = '';
             if (rememberCheckbox?.checked) storeRememberedPassword(candidate);
             else clearRememberedPassword();
             resolve(candidate);
             return;
           }
-          errorBox.textContent = bilingual('密码错误，请重试。', 'Incorrect password. Please try again.');
+          if (outcome === 'invalid') {
+            errorBox.textContent = bilingual('密码错误，请重试。', 'Incorrect password. Please try again.');
+            input.value = '';
+          } else {
+            errorBox.textContent = bilingual('无法连接服务器，请检查网络后重试。', 'Unable to reach the server. Check your network and try again.');
+          }
           errorBox.hidden = false;
-          input.value = '';
           input.focus();
         });
       };
@@ -1878,19 +2137,23 @@ async function ensureAccessPassword(): Promise<string> {
   return accessPasswordPromise;
 }
 
-/** Clears the cached password and any locally stored copy of it (both the tab-scoped and the 7-day "remember me" copy), without reloading. */
+/** Clears the cached password, derived keys, and any locally stored copy of it without reloading. */
 function forgetAccessPassword(): void {
   accessPasswordCache = null;
   accessPasswordPromise = null;
+  clearSyncKeyCache();
+  clearPortablePasswordKeyCache();
   try { sessionStorage.removeItem(ACCESS_PASSWORD_STORAGE_KEY); } catch { /* Ignore. */ }
   clearRememberedPassword();
 }
 
-/** Logs out: drops any active session, clears the password, and reloads to a clean state. */
+/** Logs out: drops any active session, waits briefly for in-flight KV sync, clears the password, and reloads. */
 function logout(): void {
   try { disconnect(bilingual('已退出登录', 'Logged out')); } catch { /* No active session to close. */ }
-  forgetAccessPassword();
-  location.reload();
+  void flushPendingRemoteSync(1_500).finally(() => {
+    forgetAccessPassword();
+    location.reload();
+  });
 }
 
 async function issueTicket(signal: AbortSignal): Promise<{ ticket: string; sessionId: string }> {
@@ -1918,12 +2181,127 @@ async function issueTicket(signal: AbortSignal): Promise<{ ticket: string; sessi
   return { ticket: payload.ticket, sessionId: payload.sessionId };
 }
 
+/** Binds open/message/error/close listeners uniformly for both initial and auto-reconnected SSH sockets. */
+function attachSshSocketListeners(
+  activeSocket: WebSocket,
+  generation: number,
+  params: ReconnectParams,
+  isReconnect: boolean,
+): void {
+  activeSocket.addEventListener('open', () => {
+    if (socket !== activeSocket || generation !== connectGeneration) {
+      activeSocket.close(1000, 'Connection attempt superseded');
+      return;
+    }
+    if (isReconnect) resetTerminalForConnection(terminal);
+    fitTerminal(isReconnect);
+    const size = clampTerminalSize(terminal.cols, terminal.rows);
+    const config: ConnectionConfig = {
+      type: 'connect',
+      host: params.host,
+      port: params.port,
+      username: params.username,
+      authMethod: params.authMethod,
+      cols: size.cols,
+      rows: size.rows,
+      term: params.term,
+    };
+    if (params.authMethod === 'password') config.password = params.password;
+    else config.privateKey = params.privateKey;
+    if (params.pinnedKey) config.expectedFingerprint = params.pinnedKey;
+    activeSocket.send(JSON.stringify(config));
+    updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
+    event(isReconnect
+      ? bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).')
+      : bilingual('WebSocket 已建立，正在打开 SSH 传输。', 'WebSocket established; opening SSH transport.'), 'transport');
+  }, { once: true });
+
+  activeSocket.addEventListener('message', (socketEvent) => {
+    void handleSocketData(socketEvent.data as string | ArrayBuffer | Blob, activeSocket, generation);
+  });
+
+  activeSocket.addEventListener('error', () => {
+    if (socket !== activeSocket) return;
+    // The browser always fires a `close` event immediately after `error`.
+    // Log the transport failure here and let the `close` handler decide
+    // whether to trigger auto-reconnect or transition to the error state.
+    const message = localized('WebSocket 传输错误。', 'WebSocket transport error.');
+    event(localize(message), 'transport', true);
+  });
+
+  activeSocket.addEventListener('close', (closeEvent) => {
+    if (socket !== activeSocket) return;
+    socket = null;
+    currentSessionId = '';
+    pendingHistory = null;
+    currentExpectedFingerprint = '';
+    currentRememberedFingerprint = '';
+    const wasActive = connectionState === 'connected';
+    const isUnexpected = closeEvent.code !== 1000 && closeEvent.code !== 1005;
+
+    if (isUnexpected && sshReconnectManager) {
+      // Main SSH drop invalidates the Durable Object and its auxiliary tokens,
+      // so reset child channels here; fresh attach URLs arrive once SSH reconnects.
+      stopTimers();
+      fileManager.reset();
+      fileTree?.setReady(false);
+      processManager.reset();
+      resetNetworkMetric();
+      clearHostKeyPrompt();
+      invalidateHistoryPasswordLoad();
+      const reason = bilingual('SSH 连接断开，正在重连…', 'SSH connection lost; reconnecting…');
+      event(reason, 'disconnect', true);
+      updateConnectionStatus(messageTranslation(reason));
+      setState('connecting');
+      if (wasActive) toast(reason, 'error');
+      return;
+    }
+
+    // Normal close or reconnect disabled — full cleanup.
+    sshReconnectManager?.reset();
+    sshReconnectManager = null;
+    reconnectParams = null;
+    stopTimers();
+    fileManager.reset();
+    fileTree?.setReady(false);
+    processManager.reset();
+    resetNetworkMetric();
+    clearHostKeyPrompt();
+    invalidateHistoryPasswordLoad();
+    const reason = closeEvent.reason
+      ? bilingualServerMessage(closeEvent.reason)
+      : closeEvent.code === 1000
+        ? bilingual('会话已关闭。', 'Session closed.')
+        : bilingual(`会话已关闭（${closeEvent.code}）。`, `Session closed (${closeEvent.code}).`);
+    event(reason, 'disconnect', isUnexpected);
+    if (isUnexpected) showFormError(reason);
+    updateConnectionStatus(messageTranslation(reason));
+    setState(isUnexpected ? 'error' : 'idle');
+    if (wasActive || isUnexpected) toast(reason, isUnexpected ? 'error' : 'info');
+  });
+}
+
 /** Factory that builds a fresh SSH WebSocket for reconnection attempts. */
-function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
-  return async (attempt: number): Promise<WebSocket> => {
-    const params = reconnectParams!;
+function createSshReconnectFactory(getManager: () => WebSocketReconnectManager | null): (attempt: number) => Promise<WebSocket> {
+  return async (): Promise<WebSocket> => {
+    const manager = getManager();
+    const params = reconnectParams;
+    if (!manager || sshReconnectManager !== manager || !params) {
+      throw new Error('Reconnect cancelled');
+    }
     const abortController = new AbortController();
-    const { ticket, sessionId } = await issueTicket(abortController.signal);
+    authorizationAbort = abortController;
+    let ticket: string;
+    let sessionId: string;
+    try {
+      ({ ticket, sessionId } = await issueTicket(abortController.signal));
+    } finally {
+      if (authorizationAbort === abortController) authorizationAbort = null;
+    }
+    if (sshReconnectManager !== manager || !reconnectParams) {
+      throw new Error('Reconnect cancelled');
+    }
+    const currentParams = reconnectParams;
     currentSessionId = sessionId;
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1935,48 +2313,10 @@ function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
     const generation = ++connectGeneration;
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
-
-    ws.addEventListener('open', () => {
-      if (generation !== connectGeneration) {
-        ws.close(1000, 'Connection superseded');
-        return;
-      }
-      // Reset terminal for the new session.
-      resetTerminalForConnection(terminal);
-      fitTerminal(true);
-
-      const config: ConnectionConfig = {
-        type: 'connect',
-        host: params.host,
-        port: params.port,
-        username: params.username,
-        authMethod: params.authMethod as AuthMethod,
-        cols: terminal.cols,
-        rows: terminal.rows,
-        term: params.term,
-      };
-      if (params.authMethod === 'password') config.password = params.password;
-      else config.privateKey = params.privateKey;
-      if (params.pinnedKey) config.expectedFingerprint = params.pinnedKey;
-
-      ws.send(JSON.stringify(config));
-      updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
-      event(bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).'), 'transport');
-    }, { once: true });
-
-    ws.addEventListener('message', (socketEvent) => {
-      void handleSocketData(socketEvent.data as string | ArrayBuffer | Blob, ws, generation);
-    });
-
-    ws.addEventListener('error', () => {
-      if (socket !== ws) return;
-      const message = localized('WebSocket 传输错误。', 'WebSocket transport error.');
-      event(localize(message), 'transport', true);
-    });
-
     socket = ws;
-    currentExpectedFingerprint = params.pinnedKey ?? '';
-    decoder = createDecoder(params.encoding);
+    currentExpectedFingerprint = currentParams.pinnedKey ?? '';
+    decoder = createDecoder(currentParams.encoding);
+    attachSshSocketListeners(ws, generation, currentParams, true);
     return ws;
   };
 }
@@ -1986,13 +2326,20 @@ function handleSshReconnectLog(entry: ReconnectLogEntry): void {
   if (entry.event === 'give_up') {
     // Reconnect exhausted — perform full cleanup that was deferred.
     const reason = bilingual('SSH 重连失败，已达最大重试次数。', 'SSH reconnect failed; maximum retries reached.');
+    socket = null;
+    currentSessionId = '';
+    sshReconnectManager = null;
+    reconnectParams = null;
+    stopTimers();
     event(reason, 'disconnect', true);
+    showFormError(reason);
     updateConnectionStatus(messageTranslation(reason));
     setState('error');
     toast(reason, 'error');
     fileManager.reset();
     fileTree?.setReady(false);
     processManager.reset();
+    resetNetworkMetric();
   } else if (entry.event === 'reconnect_attempt') {
     updateConnectionStatus(localized(
       `正在重连 SSH（${entry.attempt}/${entry.maxAttempts}）…`,
@@ -2077,98 +2424,23 @@ async function connect(): Promise<void> {
     activeSocket.binaryType = 'arraybuffer';
 
     // Persist connection parameters so the reconnect factory can reuse them.
-    reconnectParams = { host, port, username, authMethod: method, term, encoding: ui.encoding.value };
-    if (method === 'password') reconnectParams.password = password;
-    else reconnectParams.privateKey = privateKey;
-    if (pinnedKey) reconnectParams.pinnedKey = pinnedKey;
+    const params: ReconnectParams = { host, port, username, authMethod: method, term, encoding: ui.encoding.value };
+    if (method === 'password') params.password = password;
+    else params.privateKey = privateKey;
+    if (pinnedKey) params.pinnedKey = pinnedKey;
+    reconnectParams = params;
 
     // Set up (or replace) the SSH reconnect manager.
     sshReconnectManager?.reset();
-    sshReconnectManager = new WebSocketReconnectManager({
+    let manager: WebSocketReconnectManager | null = null;
+    manager = new WebSocketReconnectManager({
       id: 'SSH',
-      onConnect: createSshReconnectFactory(),
+      onConnect: createSshReconnectFactory(() => manager),
       onLog: handleSshReconnectLog,
     });
-    sshReconnectManager.attach(activeSocket);
-
-    activeSocket.addEventListener('open', () => {
-      if (socket !== activeSocket || generation !== connectGeneration) {
-        activeSocket.close(1000, 'Connection attempt superseded');
-        return;
-      }
-      fitTerminal(false);
-      const config: ConnectionConfig = {
-        type: 'connect',
-        host,
-        port,
-        username,
-        authMethod: method,
-        cols: terminal.cols,
-        rows: terminal.rows,
-        term,
-      };
-      if (method === 'password') config.password = password;
-      else config.privateKey = privateKey;
-      if (pinnedKey) config.expectedFingerprint = pinnedKey;
-      activeSocket.send(JSON.stringify(config));
-      updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
-      event(bilingual('WebSocket 已建立，正在打开 SSH 传输。', 'WebSocket established; opening SSH transport.'), 'transport');
-    }, { once: true });
-    activeSocket.addEventListener('message', (socketEvent) => {
-      void handleSocketData(socketEvent.data as string | ArrayBuffer | Blob, activeSocket, generation);
-    });
-    activeSocket.addEventListener('error', () => {
-      if (socket !== activeSocket) return;
-      const message = localized('WebSocket 传输错误。', 'WebSocket transport error.');
-      event(localize(message), 'transport', true);
-      showFormError(localize(message));
-      toast(localize(message), 'error');
-      failActiveConnection(activeSocket, 'WebSocket transport error', message);
-    });
-    activeSocket.addEventListener('close', (closeEvent) => {
-      if (socket !== activeSocket) return;
-      socket = null;
-      currentSessionId = '';
-      pendingHistory = null;
-      currentExpectedFingerprint = '';
-      currentRememberedFingerprint = '';
-      const wasActive = connectionState === 'connected';
-      const isUnexpected = closeEvent.code !== 1000 && closeEvent.code !== 1005;
-
-      if (isUnexpected && sshReconnectManager) {
-        // The reconnect manager will attempt reconnection autonomously.
-        // Skip tearing down child connections — they each have their own
-        // reconnect logic that fires independently.
-        stopTimers();
-        resetNetworkMetric();
-        clearHostKeyPrompt();
-        invalidateHistoryPasswordLoad();
-        const reason = bilingual('SSH 连接断开，正在重连…', 'SSH connection lost; reconnecting…');
-        event(reason, 'disconnect', true);
-        updateConnectionStatus(messageTranslation(reason));
-        setState('connecting');
-        if (wasActive) toast(reason, 'error');
-        return;
-      }
-
-      // Normal close or reconnect not available — full cleanup.
-      stopTimers();
-      fileManager.reset();
-      fileTree?.setReady(false);
-      processManager.reset();
-      resetNetworkMetric();
-      clearHostKeyPrompt();
-      invalidateHistoryPasswordLoad();
-      const reason = closeEvent.reason
-        ? bilingualServerMessage(closeEvent.reason)
-        : closeEvent.code === 1000
-          ? bilingual('会话已关闭。', 'Session closed.')
-          : bilingual(`会话已关闭（${closeEvent.code}）。`, `Session closed (${closeEvent.code}).`);
-      event(reason, 'disconnect', isUnexpected);
-      updateConnectionStatus(messageTranslation(reason));
-      setState(isUnexpected ? 'error' : 'idle');
-      if (wasActive) toast(reason, isUnexpected ? 'error' : 'info');
-    });
+    sshReconnectManager = manager;
+    manager.attach(activeSocket);
+    attachSshSocketListeners(activeSocket, generation, params, false);
   } catch (error) {
     if (authorizationAbort === abortController) authorizationAbort = null;
     if (generation !== connectGeneration) return;
@@ -2268,6 +2540,12 @@ function copySafeLink(): void {
   );
 }
 
+function setSelectValueIfValid(select: HTMLSelectElement, value: string): boolean {
+  const exists = Array.from(select.options).some((option) => option.value === value);
+  if (exists) select.value = value;
+  return exists;
+}
+
 function setPortValue(value: string | number, source: string): void {
   if (String(value).trim() === '') {
     ui.port.value = '22';
@@ -2297,8 +2575,8 @@ function applyURLParameters(): boolean {
   }
   if (value('username')) ui.username.value = value('username')!;
   if (value('command')) ui.initialCommand.value = value('command')!;
-  if (value('term')) ui.termType.value = value('term')!;
-  if (value('encoding')) ui.encoding.value = value('encoding')!;
+  if (value('term')) setSelectValueIfValid(ui.termType, value('term')!);
+  if (value('encoding')) setSelectValueIfValid(ui.encoding, value('encoding')!);
   if (value('fingerprint')) ui.fingerprint.value = value('fingerprint')!;
   if (value('title')) document.title = value('title')!;
 
@@ -2306,7 +2584,9 @@ function applyURLParameters(): boolean {
   if (legacyPassword) {
     try {
       const bytes = Uint8Array.from(atob(legacyPassword), (character) => character.charCodeAt(0));
+      setAuthMethod('password');
       ui.password.value = new TextDecoder().decode(bytes);
+      passwordDirty = true;
       toast(bilingual('已从链接载入密码，使用后请从浏览器历史记录中删除该链接。', 'Password loaded from the link. Remove the link from browser history after use.'), 'error');
     } catch {
       toast(bilingual('密码 URL 参数不是有效的 Base64。', 'The password URL parameter is not valid Base64.'), 'error');
@@ -2333,8 +2613,8 @@ function applyWSSHOptions(options: WSSHOptions): void {
     ui.privateKey.value = key;
   }
   if (options.command !== undefined) ui.initialCommand.value = options.command;
-  if (options.term !== undefined) ui.termType.value = options.term;
-  if (options.encoding !== undefined) ui.encoding.value = options.encoding;
+  if (options.term !== undefined) setSelectValueIfValid(ui.termType, options.term);
+  if (options.encoding !== undefined) setSelectValueIfValid(ui.encoding, options.encoding);
   if (options.fingerprint !== undefined) ui.fingerprint.value = options.fingerprint;
 }
 
@@ -2360,7 +2640,7 @@ function initializeCompatibilityAPI(): void {
     send: sendTerminalData,
     resize: () => fitTerminal(true),
     set_encoding: (encoding: string) => {
-      ui.encoding.value = encoding;
+      setSelectValueIfValid(ui.encoding, encoding);
       decoder = createDecoder(encoding);
     },
     reset_encoding: () => {
@@ -2457,8 +2737,12 @@ ui.emptyConnect.addEventListener('click', () => {
 });
 ui.clearTerminal.addEventListener('click', () => terminal.clear());
 ui.fullscreenTerminal.addEventListener('click', async () => {
-  if (document.fullscreenElement === ui.terminalCard) await document.exitFullscreen();
-  else await ui.terminalCard.requestFullscreen();
+  try {
+    if (document.fullscreenElement === ui.terminalCard) await document.exitFullscreen();
+    else await ui.terminalCard.requestFullscreen();
+  } catch {
+    toast(bilingual('此浏览器不支持或拒绝了全屏切换。', 'Fullscreen mode is unavailable or was declined by this browser.'), 'error');
+  }
 });
 document.addEventListener('fullscreenchange', () => fitTerminal(true));
 ui.fileManagerTab.addEventListener('click', () => toggleWorkspaceTab('files'));
@@ -2640,6 +2924,7 @@ let storedTheme: string | null = null;
 try { storedTheme = localStorage.getItem(THEME_STORAGE_KEY); } catch { /* Storage can be disabled. */ }
 if (storedTheme === 'light' || storedTheme === 'dark') document.documentElement.dataset.theme = storedTheme;
 async function initialize(): Promise<void> {
+  applyLanguage(currentLanguage);
   await ensureAccessPassword();
   profiles = await loadProfiles();
   applyLanguage(currentLanguage);
@@ -2665,6 +2950,7 @@ void initialize().catch(async () => {
   // History initialization must never make the connection UI unavailable —
   // but the password gate still must resolve first; it must never be
   // skipped just because something else in initialize() failed.
+  applyLanguage(currentLanguage);
   await ensureAccessPassword();
   profiles = loadCurrentProfiles();
   applyLanguage(currentLanguage);

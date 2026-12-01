@@ -6,6 +6,7 @@ import {
   SSH_MSG_CHANNEL_FAILURE,
   SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
   SSH_MSG_CHANNEL_OPEN_FAILURE,
+  SSH_MSG_CHANNEL_REQUEST,
   SSH_MSG_CHANNEL_SUCCESS,
   SSH_MSG_CHANNEL_WINDOW_ADJUST,
   SSH_MSG_DEBUG,
@@ -45,7 +46,7 @@ import { SSHAuth } from '../ssh/auth';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
 import { classifyHostKey } from '../ssh/host-key';
-import { encodeString, readUint32, toBufferSource } from '../ssh/utils';
+import { encodeString, readUint32, toBufferSource, writeUint32 } from '../ssh/utils';
 import { parseTopSnapshot } from './top-parser';
 import { retainTrailingMarkerPrefix } from './process-framing';
 
@@ -77,6 +78,8 @@ interface PendingProcessKillChannel {
   stderr: string;
   stdoutBytes: number;
   stderrBytes: number;
+  exitStatus: number | null;
+  exitSignal: string | null;
   finalized: boolean;
 }
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
@@ -113,7 +116,7 @@ const PROCESS_SNAPSHOT_MARKER = '__CF_WEBSSH_TOP_SNAPSHOT__';
 // `netstat -ibn` and takes the first 32 <Link#N> rows that are not `lo*`. Any failure
 // (no /sys/class/net, netstat missing, non-numeric counters) leaves the block empty and the
 // frontend treats the tick as "no network sample".
-const PROCESS_MONITOR_COMMAND = "LC_ALL=C LANG=C sh -c 'os=$(uname -s 2>/dev/null || echo Linux); export COLUMNS=4096; while :; do printf \"\\137\\137CF_WEBSSH_TOP_SNAPSHOT\\137\\137\\n\"; case \"$os\" in FreeBSD) top -b -a -d 1 2>/dev/null || exit 127;; Darwin) top -l 1 -c -n 0 -s 0 2>/dev/null || exit 127;; *) top -b -c -n 1 -w 0 2>/dev/null || top -b -c -n 1 2>/dev/null || top -b -n 1 2>/dev/null || exit 127;; esac; printf \"\\137\\137CF_WEBSSH_NETWORK\\137\\137\\n\"; NETN=0; if [ -d /sys/class/net ]; then for NDIR in /sys/class/net/*; do [ -d \"$NDIR\" ] || continue; NAME=${NDIR##*/}; case \"$NAME\" in lo|docker*|veth*|br-*|tun*|tailscale*) continue;; esac; RX=$(cat \"$NDIR/statistics/rx_bytes\" 2>/dev/null) || continue; TX=$(cat \"$NDIR/statistics/tx_bytes\" 2>/dev/null) || continue; case \"$RX$TX\" in *[!0-9]*) continue;; esac; NETN=$((NETN+1)); [ \"$NETN\" -ge 32 ] && break; printf \"%s\\t%s\\t%s\\n\" \"$NAME\" \"$RX\" \"$TX\"; done; elif command -v netstat >/dev/null 2>&1; then netstat -ibn 2>/dev/null | grep -v \"^lo\" | grep \"<Link#[0-9]>\" | head -n 32 | awk -v OFS=\"\\t\" \"{print \\$1, \\$7, \\$10}\"; fi; sleep 2; done'";
+const PROCESS_MONITOR_COMMAND = "LC_ALL=C LANG=C sh -c 'os=$(uname -s 2>/dev/null || echo Linux); export COLUMNS=4096; while :; do printf \"\\137\\137CF_WEBSSH_TOP_SNAPSHOT\\137\\137\\n\"; case \"$os\" in FreeBSD) top -b -a -d 1 2>/dev/null || exit 127;; Darwin) top -l 1 -c -n 0 -s 0 2>/dev/null || exit 127;; *) top -b -c -n 1 -w 0 2>/dev/null || top -b -c -n 1 2>/dev/null || top -b -n 1 2>/dev/null || exit 127;; esac; printf \"\\137\\137CF_WEBSSH_NETWORK\\137\\137\\n\"; NETN=0; if [ -d /sys/class/net ]; then for NDIR in /sys/class/net/*; do [ -d \"$NDIR\" ] || continue; NAME=${NDIR##*/}; case \"$NAME\" in lo|docker*|veth*|br-*|tun*|tailscale*) continue;; esac; RX=$(cat \"$NDIR/statistics/rx_bytes\" 2>/dev/null) || continue; TX=$(cat \"$NDIR/statistics/tx_bytes\" 2>/dev/null) || continue; case \"$RX$TX\" in *[!0-9]*) continue;; esac; printf \"%s\\t%s\\t%s\\n\" \"$NAME\" \"$RX\" \"$TX\"; NETN=$((NETN+1)); [ \"$NETN\" -ge 32 ] && break; done; elif command -v netstat >/dev/null 2>&1; then netstat -ibn 2>/dev/null | grep -v \"^lo\" | grep -E \"<Link#[0-9]+>\" | head -n 32 | awk -v OFS=\"\\t\" \"{print \\$1, \\$7, \\$10}\"; fi; sleep 2; done'";
 const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
 
 export class SSHSession {
@@ -240,6 +243,7 @@ export class SSHSession {
     this.keepaliveTimer = null;
     this.shellTimer = null;
     this.inputQueue = [];
+    this.queueHeadOffset = 0;
     this.queuedBytes = 0;
     this.sftpHandler?.dispose();
     this.sftpHandler = null;
@@ -343,6 +347,7 @@ export class SSHSession {
   }
 
   private async handlePacket(packet: SSHPacket): Promise<void> {
+    if (packet.payload.length === 0) throw new Error('Malformed empty SSH packet');
     const type = packet.payload[0];
     if (type === SSH_MSG_DISCONNECT) {
       this.validateDisconnect(packet.payload);
@@ -438,7 +443,9 @@ export class SSHSession {
 
   private async handleEcdhReply(payload: Uint8Array): Promise<void> {
     if (!this.kexName || !this.clientPublic || !this.localKex || !this.remoteKex) throw new Error('Unexpected key exchange reply');
-    const { hostKey, serverRawPublicKey, signature } = ECDHKeyExchange.parseReply(payload);
+    const { hostKey, serverRawPublicKey, signature } = isCurve25519KEXAlgorithm(this.kexName)
+      ? Curve25519KeyExchange.parseReply(payload)
+      : ECDHKeyExchange.parseReply(payload);
     let sharedSecret: Uint8Array;
     let hash: Uint8Array;
     if (isCurve25519KEXAlgorithm(this.kexName)) {
@@ -662,6 +669,7 @@ export class SSHSession {
             // The PID is a validated safe integer (1..2^31-1); interpolation is safe because
             // its decimal representation cannot contain shell metacharacters.
             await this.sendEncrypted(channel.buildExecRequest(`kill -TERM ${kill.pid}`));
+            kill.timeout = setTimeout(() => this.expirePendingProcessKill(kill), PROCESS_KILL_CHANNEL_OPEN_TIMEOUT_MS);
           } catch (error) {
             this.finalizeProcessKill(kill, error instanceof Error ? error.message : String(error));
             await this.sendAuxiliaryChannelClose(channel);
@@ -715,6 +723,28 @@ export class SSHSession {
       }
       return;
     }
+    if (type === SSH_MSG_CHANNEL_REQUEST) {
+      let offset = 5;
+      const requestType = this.readString(payload, offset);
+      offset = requestType.next;
+      if (offset >= payload.length || payload[offset] > 1) throw new Error('Malformed SSH channel request');
+      const wantsReply = payload[offset++] === 1;
+      const kill = this.pendingProcessKillChannels.get(channelID);
+      if (kill) {
+        if (requestType.value === 'exit-status' && offset + 4 === payload.length) {
+          kill.exitStatus = readUint32(payload, offset);
+        } else if (requestType.value === 'exit-signal') {
+          try { kill.exitSignal = this.readString(payload, offset).value; } catch { /* ignore malformed signal */ }
+        }
+      }
+      if (wantsReply && channel.isOpen()) {
+        const failure = new Uint8Array(5);
+        failure[0] = SSH_MSG_CHANNEL_FAILURE;
+        writeUint32(failure, 1, channel.getRemoteChannelID());
+        await this.sendEncrypted(failure);
+      }
+      return;
+    }
     if (type === SSH_MSG_CHANNEL_SUCCESS || type === SSH_MSG_CHANNEL_FAILURE) {
       channel.handleRequestResult(payload);
       this.clearPendingSFTPChannelOpen(channel);
@@ -751,6 +781,10 @@ export class SSHSession {
         } else {
           this.sendProcessJson({ type: 'process_ready' });
         }
+      } else if (this.pendingProcessKillChannels.has(channelID) && type === SSH_MSG_CHANNEL_FAILURE) {
+        const kill = this.pendingProcessKillChannels.get(channelID)!;
+        this.finalizeProcessKill(kill, 'SSH server rejected the kill command');
+        await this.sendAuxiliaryChannelClose(channel);
       }
       return;
     }
@@ -857,9 +891,14 @@ export class SSHSession {
   }
 
   attachProcessWebSocket(ws: WebSocket): void {
-    if (this.phase === 'closed' || this.processWebSocket) {
+    if (this.phase === 'closed') {
       try { ws.close(1008, 'Process monitor is unavailable'); } catch { /* already closed */ }
       return;
+    }
+    if (this.processWebSocket && this.processWebSocket !== ws) {
+      const previous = this.processWebSocket;
+      this.detachProcessWebSocket(previous);
+      try { previous.close(1000, 'Replaced by reconnected process monitor'); } catch { /* already closed */ }
     }
     this.processWebSocket = ws;
   }
@@ -933,6 +972,8 @@ export class SSHSession {
       stderr: '',
       stdoutBytes: 0,
       stderrBytes: 0,
+      exitStatus: null,
+      exitSignal: null,
       finalized: false,
     };
     this.channels.set(channelID, channel);
@@ -1094,12 +1135,9 @@ export class SSHSession {
       }
     }
     const stdout = kill.stdout;
-    const stderr = errorMessage ?? kill.stderr;
-    const ok = errorMessage === undefined && stderr.trim() === '';
-    // The SSH RFC exposes the exit code via a server-sent channel request before close; this
-    // session does not currently decode that request, so we cannot report the real status here.
-    // Surface "null" so the client knows we fell back to the stderr heuristic.
-    const exitStatus: number | null = null;
+    const stderr = errorMessage ?? (kill.stderr || (kill.exitSignal ? `Terminated by signal ${kill.exitSignal}` : ''));
+    const ok = errorMessage === undefined && kill.exitSignal === null && (kill.exitStatus !== null ? kill.exitStatus === 0 : stderr.trim() === '');
+    const exitStatus: number | null = kill.exitStatus;
     this.sendProcessJson({
       type: 'process_kill_result',
       pid: kill.pid,
@@ -1142,8 +1180,8 @@ export class SSHSession {
       requestId: expected.requestId,
       ok: false,
       exitStatus: null,
-      stdout: '',
-      stderr: 'Timed out opening the kill channel',
+      stdout: expected.stdout,
+      stderr: expected.openConfirmed ? 'Timed out waiting for kill command to finish' : 'Timed out opening the kill channel',
     });
     // Release the pending kill entry (with its decoders + stdout/stderr buffers)
     // so repeated timeouts cannot accumulate in worker memory. We deliberately
@@ -1166,9 +1204,14 @@ export class SSHSession {
   }
 
   attachSFTPWebSocket(ws: WebSocket): void {
-    if (this.phase === 'closed' || this.sftpWebSocket) {
+    if (this.phase === 'closed') {
       try { ws.close(1008, 'SFTP connection is unavailable'); } catch { /* already closed */ }
       return;
+    }
+    if (this.sftpWebSocket && this.sftpWebSocket !== ws) {
+      const previous = this.sftpWebSocket;
+      this.detachSFTPWebSocket(previous);
+      try { previous.close(1000, 'Replaced by reconnected SFTP client'); } catch { /* already closed */ }
     }
     this.sftpWebSocket = ws;
   }

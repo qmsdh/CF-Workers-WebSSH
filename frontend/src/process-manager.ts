@@ -279,6 +279,7 @@ export class ProcessManager {
   }
 
   attach(url: string): void {
+    this.clearReconnectTimer();
     this.wantConnection = true;
     this.url = url;
     this.reconnectAttempts = 0;
@@ -316,6 +317,7 @@ export class ProcessManager {
         `[WS-Reconnect] ${new Date().toISOString()} | Process | disconnect | code=${event.code} | reason="${event.reason}"`,
       );
       this.socket = null;
+      this.abortPendingKillsOnDisconnect();
       if (event.code !== 1000 && event.code !== 1005) {
         // Unexpected drop. Auto-reconnect unless the user intentionally tore the session down.
         if (this.wantConnection) {
@@ -329,12 +331,12 @@ export class ProcessManager {
 
   reset(): void {
     this.wantConnection = false;
+    this.url = null;
+    this.reconnectAttempts = 0;
     this.clearReconnectTimer();
     this.resetSocket();
     this.snapshot = null;
-    for (const requestId of this.pendingKills.keys()) {
-      this.pendingKillsByPid.delete(this.pendingKills.get(requestId)!.pid);
-    }
+    this.pendingKillsByPid.clear();
     this.pendingKills.clear();
     if (this.elements.killDialog.open) this.elements.killDialog.close('reject');
     this.elements.killDialogResult.hidden = true;
@@ -452,6 +454,29 @@ export class ProcessManager {
     } else {
       this.toastKillResult(result);
     }
+  }
+
+  private abortPendingKillsOnDisconnect(): void {
+    if (this.pendingKills.size === 0) return;
+    const disconnected = [...this.pendingKills.entries()];
+    this.pendingKills.clear();
+    this.pendingKillsByPid.clear();
+    const dialogRequestId = this.elements.killDialog.open ? this.elements.killDialog.dataset.requestId : undefined;
+    for (const [requestId, context] of disconnected) {
+      const result: ProcessKillResult = {
+        type: 'process_kill_result',
+        pid: context.pid,
+        requestId,
+        ok: false,
+        exitStatus: null,
+        stdout: '',
+        stderr: this.getLanguage() === 'zh-CN' ? '进程监控连接已断开' : 'Process monitor disconnected',
+      };
+      if (dialogRequestId && dialogRequestId === requestId) {
+        this.renderKillDialogResult(result);
+      }
+    }
+    this.render();
   }
 
   private bindKillDialog(): void {
@@ -705,12 +730,13 @@ export class ProcessManager {
         cell.textContent = value;
         const isCopyable = index === 0 || index === 7;
         if (isCopyable) {
+          const copyHint = language === 'zh-CN' ? `${value} — 点击复制` : `${value} — Click to copy`;
           cell.className = 'process-copyable';
           cell.tabIndex = 0;
           cell.dataset.processCopyValue = value;
           cell.dataset.processCopyKind = index === 0 ? 'pid' : 'command';
-          cell.title = `${value} — 点击复制 / Click to copy`;
-          cell.setAttribute('aria-label', `${value} — 点击复制 / Click to copy`);
+          cell.title = copyHint;
+          cell.setAttribute('aria-label', copyHint);
         } else if (index === values.length - 1) {
           cell.title = value;
         }

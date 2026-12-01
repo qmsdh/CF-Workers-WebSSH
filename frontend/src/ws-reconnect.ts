@@ -224,6 +224,15 @@ export class WebSocketReconnectManager {
       // onConnect() may return while the socket is still CONNECTING.
       if (newSocket.readyState === WebSocket.OPEN) {
         onConnectSuccess();
+      } else if (newSocket.readyState >= WebSocket.CLOSING) {
+        this.log({
+          timestamp: new Date().toISOString(),
+          id: this.id,
+          event: 'reconnect_failed',
+          attempt: attemptSnapshot,
+          maxAttempts: this.maxAttempts,
+        });
+        this.tryReconnect();
       } else {
         newSocket.addEventListener('open', onConnectSuccess, { once: true });
       }

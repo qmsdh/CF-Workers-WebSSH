@@ -1,5 +1,5 @@
-import { SSHPacket } from '../types';
-import { readUint32, writeUint32 } from './utils';
+import type { SSHPacket } from '../types.ts';
+import { readUint32, writeUint32 } from './utils.ts';
 
 const EMPTY_BUFFER = new Uint8Array(0);
 const COMPACT_CHUNKS_THRESHOLD = 32;
@@ -153,7 +153,7 @@ export class SSHPacketParser {
       }
 
       const paddingLength = decrypted[0];
-      if (paddingLength < 4 || paddingLength >= packetLength) {
+      if (paddingLength < 4 || paddingLength >= packetLength - 1) {
         throw new Error(`Invalid padding length ${paddingLength} for packet length ${packetLength}`);
       }
       const payload = decrypted.subarray(1, 1 + packetLength - 1 - paddingLength);
@@ -207,7 +207,7 @@ export class SSHPacketParser {
     }
 
     const paddingLength = decrypted[4];
-    if (paddingLength < 4 || paddingLength >= packetLength) {
+    if (paddingLength < 4 || paddingLength >= packetLength - 1) {
       throw new Error(`Invalid padding length ${paddingLength} for packet length ${packetLength}`);
     }
     const payload = decrypted.subarray(5, 5 + packetLength - 1 - paddingLength);

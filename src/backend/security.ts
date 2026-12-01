@@ -90,10 +90,10 @@ export function isPrivateAddress(host: string): boolean {
   if (!value.includes(':')) return false;
   const ipv6 = normalizeIPv6(value);
   if (ipv6 === '::' || ipv6 === '::1'
-    || /^f[cd]/.test(ipv6)
-    || /^fe[89ab]/.test(ipv6)
+    || /^f[cd][0-9a-f]{2}:/.test(ipv6)
+    || /^fe[89ab][0-9a-f]:/.test(ipv6)
     || ipv6.startsWith('2001:db8:')
-    || ipv6.startsWith('ff')) return true;
+    || /^ff[0-9a-f]{2}:/.test(ipv6)) return true;
   if (ipv6.startsWith('::ffff:')) {
     const mapped = ipv6.slice('::ffff:'.length);
     if (isIPv4(mapped)) return isPrivateAddress(mapped);

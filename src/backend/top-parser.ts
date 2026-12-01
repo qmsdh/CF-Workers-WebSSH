@@ -134,7 +134,7 @@ function parseUsage(lines: string[], kind: 'Mem' | 'Swap'): ResourceUsage | null
       if (result) return result;
       continue;
     }
-    if (!new RegExp(`(?:^|\\s)(?:KiB|MiB|GiB)?\\s*${kind}\\s*:`, 'i').test(line)) continue;
+    if (!new RegExp(`(?:^|\\s)(?:KiB|MiB|GiB|TiB)?\\s*${kind}\\s*:`, 'i').test(line)) continue;
 
     // Try the explicit total/used/free labelled form first (Linux + FreeBSD Swap).
     const labelled = parseLabelledUsage(line);
@@ -151,7 +151,7 @@ function parseUsage(lines: string[], kind: 'Mem' | 'Swap'): ResourceUsage | null
 
 // Handles "X total, Y used, Z free" style lines (Linux, FreeBSD Swap).
 function parseLabelledUsage(line: string): ResourceUsage | null {
-  const unit = line.match(/(?:^|\s)(KiB|MiB|GiB)\s*(?:Mem|Swap)\s*:/i)?.[1];
+  const unit = line.match(/(?:^|\s)(KiB|MiB|GiB|TiB)\s*(?:Mem|Swap)\s*:/i)?.[1];
   const defaultMultiplier = unit ? unitMultiplier(unit) : 1;
 
   const amount = (label: string): number | null => {
@@ -335,7 +335,9 @@ function parseProcesses(lines: string[]): ProcessEntry[] {
 
 export function parseTopSnapshot(raw: string, timestamp = Date.now()): ProcessSnapshot | null {
   const cleaned = raw.replace(ANSI_ESCAPE_RE, '').replace(/\r/g, '');
-  const lines = cleaned.split('\n');
+  const networkMarkerIndex = cleaned.indexOf(PROCESS_NETWORK_MARKER);
+  const topSection = networkMarkerIndex >= 0 ? cleaned.slice(0, networkMarkerIndex) : cleaned;
+  const lines = topSection.split('\n');
   const processes = parseProcesses(lines);
   // An empty network section is indistinguishable from a missing one: map it to
   // null so the "no sample" semantics (frontend keeps the block, snapshot-empty

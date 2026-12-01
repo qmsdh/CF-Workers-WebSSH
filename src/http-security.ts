@@ -17,11 +17,11 @@ export function corsResponse(response: Response): Response {
   // 破坏 Cloudflare 运行时与浏览器之间的升级握手，导致前端概率性出现
   // "WebSocket 传输错误"（de005b5 引入的回归）。WebSocket 协议本身不受
   // 同源/CORS 约束，101 响应无需附加 CORS 头。
-  if (response.webSocket) return response;
+  if (response.status === 101 || response.webSocket) return response;
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', 'Content-Type, X-Access-Password');
+  headers.set('Access-Control-Allow-Headers', 'Content-Type, X-Access-Password, X-Access-Password-B64');
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -41,7 +41,11 @@ export function jsonError(error: string, status: number): Response {
 }
 
 export function isProductionHttp(request: Request): boolean {
-  return new URL(request.url).protocol === 'http:' && request.headers.has('CF-Connecting-IP');
+  const url = new URL(request.url);
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') return false;
+  return request.headers.has('CF-Connecting-IP');
 }
 
 export function httpsRedirect(request: Request): Response {

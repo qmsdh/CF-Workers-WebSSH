@@ -221,7 +221,7 @@ export class FileManager {
   /** Last attach URL, saved for reconnection. */
   private url: string | null = null;
   /** Pending reconnect timer id, null when idle. */
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: number | null = null;
   /** Current reconnect attempt count (0 = no attempt). */
   private reconnectAttempts = 0;
   /** Pending tree-view directory fetch promises, keyed by `tree-` prefixed requestId. */
@@ -472,6 +472,7 @@ export class FileManager {
       cancelling: false,
       cancelSent: false,
     };
+    this.elements.error.hidden = true;
     this.showProgress('upload', file.name, 0);
     this.send({ type: 'sftp_upload_start', requestId, path, size: file.size, overwrite });
     this.updateControls();
@@ -498,6 +499,7 @@ export class FileManager {
       cancelling: false,
       cancelSent: false,
     };
+    this.elements.error.hidden = true;
     this.showProgress('download', entry.name, 0);
     this.send({ type: 'sftp_download', requestId, path });
     this.updateControls();
@@ -825,13 +827,17 @@ export class FileManager {
 
   private async createDirectory(): Promise<void> {
     if (!this.ready || this.hasTransfer()) return;
+    const generation = this.generation;
+    const cwd = this.cwd;
     const input = await this.promptAction(this.localize({ zh: '新文件夹名称', en: 'New folder name' }), '');
     if (input === null) return;
+    if (generation !== this.generation || cwd !== this.cwd || !this.ready || this.hasTransfer() || !this.isSocketOpen()) return;
     let path: string;
-    try { path = joinPath(this.cwd, input); } catch {
+    try { path = joinPath(cwd, input); } catch {
       this.showError(this.localize({ zh: '文件夹名称无效。', en: 'The folder name is invalid.' }));
       return;
     }
+    this.elements.error.hidden = true;
     const requestId = this.createRequest('mkdir', path);
     this.send({ type: 'sftp_mkdir', requestId, path });
     this.setStatus({ zh: '正在新建文件夹…', en: 'Creating folder…' });
@@ -840,14 +846,18 @@ export class FileManager {
   private async renameSelected(): Promise<void> {
     const entry = this.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer()) return;
+    const generation = this.generation;
+    const cwd = this.cwd;
     const input = await this.promptAction(this.localize({ zh: '输入新名称', en: 'Enter a new name' }), entry.name);
     if (input === null || input === entry.name) return;
+    if (generation !== this.generation || cwd !== this.cwd || !this.ready || this.hasTransfer() || !this.isSocketOpen()) return;
     let newPath: string;
-    try { newPath = joinPath(this.cwd, input); } catch {
+    try { newPath = joinPath(cwd, input); } catch {
       this.showError(this.localize({ zh: '文件名无效。', en: 'The file name is invalid.' }));
       return;
     }
-    const oldPath = joinPath(this.cwd, entry.name);
+    const oldPath = joinPath(cwd, entry.name);
+    this.elements.error.hidden = true;
     const requestId = this.createRequest('rename', oldPath);
     this.send({ type: 'sftp_rename', requestId, oldPath, newPath });
     this.setStatus({ zh: '正在重命名…', en: 'Renaming…' });
@@ -856,13 +866,17 @@ export class FileManager {
   private async deleteSelected(): Promise<void> {
     const entry = this.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer()) return;
+    const generation = this.generation;
+    const cwd = this.cwd;
     const confirmed = await this.confirmAction(this.localize({
       zh: `确定要删除“${entry.name}”吗？此操作无法撤销。`,
       en: `Delete “${entry.name}”? This cannot be undone.`,
     }));
     if (!confirmed) return;
-    const path = joinPath(this.cwd, entry.name);
+    if (generation !== this.generation || cwd !== this.cwd || !this.ready || this.hasTransfer() || !this.isSocketOpen()) return;
+    const path = joinPath(cwd, entry.name);
     const operation = entry.type === 'directory' ? 'rmdir' : 'delete';
+    this.elements.error.hidden = true;
     const requestId = this.createRequest(operation, path);
     this.send({ type: operation === 'rmdir' ? 'sftp_rmdir' : 'sftp_delete', requestId, path });
     this.setStatus({ zh: '正在删除…', en: 'Deleting…' });

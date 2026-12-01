@@ -1,5 +1,5 @@
-import { SSH_MSG_USERAUTH_REQUEST } from '../types';
-import { encodeString, concat, readUint32, toBufferSource } from './utils';
+import { SSH_MSG_USERAUTH_REQUEST } from '../types.ts';
+import { encodeString, concat, readUint32, toBufferSource } from './utils.ts';
 import {
   buildKeyboardInteractiveAuthRequest,
   buildKeyboardInteractiveResponse,
@@ -9,7 +9,7 @@ import {
   passwordResponsesForChallenge,
   type KeyboardInteractiveChallenge,
   type PasswordPromptIdentity,
-} from './auth-password';
+} from './auth-password.ts';
 
 // SSH key type constants
 const SSH_ED25519 = 'ssh-ed25519';
@@ -682,12 +682,15 @@ export class SSHAuth {
    * Build DER INTEGER.
    */
   private static buildDERInteger(value: Uint8Array): Uint8Array {
-    let data = value;
-    if (data.length > 0 && (data[0] & 0x80) !== 0) {
-      data = concat(new Uint8Array([0]), data);
+    let start = 0;
+    while (start < value.length - 1 && value[start] === 0) {
+      start++;
     }
-    while (data.length > 1 && data[0] === 0 && data[1] === 0) {
-      data = data.slice(1);
+    let data = value.subarray(start);
+    if (data.length === 0) {
+      data = new Uint8Array([0]);
+    } else if ((data[0] & 0x80) !== 0) {
+      data = concat(new Uint8Array([0]), data);
     }
 
     return concat(

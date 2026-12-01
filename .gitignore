@@ -7,7 +7,6 @@ coverage/
 .env*
 !.env.example
 .workbuddy/
-tests/
 deliverables/
 frontend/dist-*
 scripts-tmp/

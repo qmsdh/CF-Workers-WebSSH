@@ -9,17 +9,34 @@ function clientAddress(request: Request): string {
   return /^[0-9A-Fa-f:.]{2,64}$/.test(value) ? value.toLowerCase() : 'unknown';
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
+async function timingSafeEqual(a: string, b: string): Promise<boolean> {
   const encoder = new TextEncoder();
-  const bufA = encoder.encode(a);
-  const bufB = encoder.encode(b);
-  if (bufA.length !== bufB.length) {
-    crypto.getRandomValues(new Uint8Array(1));
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < bufA.length; i++) diff |= bufA[i] ^ bufB[i];
+  const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+  const hmacKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const [macA, macB] = await Promise.all([
+    crypto.subtle.sign('HMAC', hmacKey, encoder.encode(a)),
+    crypto.subtle.sign('HMAC', hmacKey, encoder.encode(b)),
+  ]);
+  const viewA = new Uint8Array(macA);
+  const viewB = new Uint8Array(macB);
+  let diff = viewA.length ^ viewB.length;
+  for (let i = 0; i < viewA.length; i++) diff |= viewA[i] ^ viewB[i];
   return diff === 0;
+}
+
+function decodeAccessPasswordHeader(request: Request): string | null {
+  const encoded = request.headers.get('X-Access-Password-B64');
+  if (encoded !== null) {
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length > 16_384) return null;
+    try {
+      const binary = atob(encoded);
+      const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      return null;
+    }
+  }
+  return request.headers.get('X-Access-Password');
 }
 
 function hasValidWebSocketOrigin(request: Request): boolean {
@@ -41,7 +58,7 @@ async function sessionTicket(request: Request, env: Env): Promise<Response> {
   const raw = body as Record<string, unknown>;
   if (env.ACCESS_PASSWORD) {
     const provided = typeof raw.password === 'string' ? raw.password : '';
-    if (!timingSafeEqual(provided, env.ACCESS_PASSWORD)) return jsonError('Invalid access password', 401);
+    if (!await timingSafeEqual(provided, env.ACCESS_PASSWORD)) return jsonError('Invalid access password', 401);
   }
   const fields = Object.keys(raw).filter((field) => field !== 'password');
   if (fields.length > 0) return jsonError('Unsupported request field', 400);
@@ -71,24 +88,26 @@ async function authHandler(request: Request, env: Env): Promise<Response> {
   // elsewhere (sessionTicket) instead of locking everyone out forever.
   if (!env.ACCESS_PASSWORD) return secureResponse(Response.json({ ok: true }, { headers: { 'Cache-Control': 'no-store' } }));
   const provided = typeof (body as Record<string, unknown>).password === 'string' ? (body as Record<string, unknown>).password as string : '';
-  if (!timingSafeEqual(provided, env.ACCESS_PASSWORD)) return jsonError('Invalid access password', 401);
+  if (!await timingSafeEqual(provided, env.ACCESS_PASSWORD)) return jsonError('Invalid access password', 401);
   return secureResponse(Response.json({ ok: true }, { headers: { 'Cache-Control': 'no-store' } }));
 }
 
-const MAX_CONNECTIONS_BLOB_BYTES = 600_000;
+const MAX_CONNECTIONS_BLOB_BYTES = 768_000;
 const CONNECTIONS_KV_KEY = 'connections:blob';
+const SYNC_BLOB_PATTERN = /^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22,}$/;
 
 async function connectionsHandler(request: Request, env: Env): Promise<Response> {
   if (!env.CONNECTIONS_KV) return jsonError('Sync storage is not configured', 503);
   if (!env.ACCESS_PASSWORD) return jsonError('Access password is not configured', 403);
-  const provided = request.headers.get('X-Access-Password') ?? '';
-  if (!timingSafeEqual(provided, env.ACCESS_PASSWORD)) return jsonError('Invalid access password', 401);
+  const provided = decodeAccessPasswordHeader(request);
+  if (provided === null || !await timingSafeEqual(provided, env.ACCESS_PASSWORD)) return jsonError('Invalid access password', 401);
 
   if (request.method === 'GET') {
     const stored = await env.CONNECTIONS_KV.get(CONNECTIONS_KV_KEY);
     return secureResponse(Response.json({ blob: stored ?? null }, { headers: { 'Cache-Control': 'no-store' } }));
   }
 
+  if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) return jsonError('Expected application/json', 415);
   const contentLength = Number(request.headers.get('Content-Length') ?? 0);
   if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_CONNECTIONS_BLOB_BYTES) return jsonError('Request body is too large', 413);
   let body: unknown;
@@ -99,7 +118,9 @@ async function connectionsHandler(request: Request, env: Env): Promise<Response>
   } catch { return jsonError('Invalid JSON body', 400); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonError('Invalid JSON body', 400);
   const blob = (body as Record<string, unknown>).blob;
-  if (typeof blob !== 'string' || blob.length < 1 || blob.length > MAX_CONNECTIONS_BLOB_BYTES) return jsonError('Invalid sync payload', 400);
+  if (typeof blob !== 'string' || blob.length < 1 || blob.length > MAX_CONNECTIONS_BLOB_BYTES || !SYNC_BLOB_PATTERN.test(blob)) {
+    return jsonError('Invalid sync payload', 400);
+  }
   await env.CONNECTIONS_KV.put(CONNECTIONS_KV_KEY, blob);
   return secureResponse(Response.json({ ok: true }, { headers: { 'Cache-Control': 'no-store' } }));
 }

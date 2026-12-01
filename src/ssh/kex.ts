@@ -1,10 +1,10 @@
-import { SSH_MSG_KEXINIT, KEXInitMessage } from '../types';
+import { SSH_MSG_KEXINIT, type KEXInitMessage } from '../types.ts';
 import {
   SUPPORTED_ENCRYPTION_ALGORITHMS,
   SUPPORTED_KEX_ALGORITHMS,
   SUPPORTED_MAC_ALGORITHMS
-} from './algorithms';
-import { concat } from './utils';
+} from './algorithms.ts';
+import { concat, readUint32 } from './utils.ts';
 
 export class KEXInitBuilder {
   static build(): Uint8Array {
@@ -57,10 +57,9 @@ export function parseKEXInit(data: Uint8Array): KEXInitMessage {
     if (offset + 4 > data.length) {
       throw new Error(`Malformed KEXINIT: truncated length field at list ${i}, offset=${offset}, dataLen=${data.length}`);
     }
-    const len = (data[offset] << 24) | (data[offset+1] << 16) |
-                (data[offset+2] << 8) | data[offset+3];
+    const len = readUint32(data, offset);
     offset += 4;
-    if (len < 0 || offset + len > data.length) {
+    if (len > data.length - offset) {
       throw new Error(`Malformed KEXINIT: list ${i} length ${len} exceeds packet boundary (offset=${offset}, dataLen=${data.length})`);
     }
     let name: string;
@@ -102,8 +101,7 @@ export function parseServerSigAlgs(payload: Uint8Array): string[] {
   let offset = 1; // Skip the message type.
 
   if (offset + 4 > payload.length) throw new Error('Malformed EXT_INFO extension count');
-  const nrExtensions = (payload[offset] << 24) | (payload[offset+1] << 16) |
-                       (payload[offset+2] << 8) | payload[offset+3];
+  const nrExtensions = readUint32(payload, offset);
   offset += 4;
 
   if (nrExtensions > 1024) throw new Error(`EXT_INFO extension count is too large (${nrExtensions})`);
@@ -111,20 +109,18 @@ export function parseServerSigAlgs(payload: Uint8Array): string[] {
   let serverSigAlgs: string[] = [];
   for (let i = 0; i < nrExtensions; i++) {
     if (offset + 4 > payload.length) throw new Error('Malformed EXT_INFO extension name length');
-    const nameLen = (payload[offset] << 24) | (payload[offset+1] << 16) |
-                    (payload[offset+2] << 8) | payload[offset+3];
+    const nameLen = readUint32(payload, offset);
     offset += 4;
-    if (offset + nameLen > payload.length) throw new Error('Malformed EXT_INFO extension name');
+    if (nameLen > payload.length - offset) throw new Error('Malformed EXT_INFO extension name');
     let name: string;
     try { name = new TextDecoder('utf-8', { fatal: true }).decode(payload.subarray(offset, offset + nameLen)); }
     catch { throw new Error('Malformed EXT_INFO extension name'); }
     offset += nameLen;
 
     if (offset + 4 > payload.length) throw new Error('Malformed EXT_INFO extension value length');
-    const valueLen = (payload[offset] << 24) | (payload[offset+1] << 16) |
-                     (payload[offset+2] << 8) | payload[offset+3];
+    const valueLen = readUint32(payload, offset);
     offset += 4;
-    if (offset + valueLen > payload.length) throw new Error('Malformed EXT_INFO extension value');
+    if (valueLen > payload.length - offset) throw new Error('Malformed EXT_INFO extension value');
     const valueBytes = payload.subarray(offset, offset + valueLen);
     offset += valueLen;
 

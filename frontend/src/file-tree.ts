@@ -203,8 +203,9 @@ export class FileTree {
   /** Mark the tree as ready (SFTP channel open) or not (disconnected). */
   setReady(ready: boolean): void {
     this.ready = ready;
+    this.treeEpoch++;
+    this.inflightExpands.clear();
     if (!ready) {
-      this.treeEpoch++;
       this.root = null;
       this.selectedPath = null;
       this.focusedNode = null;
@@ -247,6 +248,7 @@ export class FileTree {
   destroy(): void {
     this.bindings.abort();
     this.treeEpoch++;
+    this.inflightExpands.clear();
     this.root = null;
     this.selectedPath = null;
     this.focusedNode = null;
@@ -714,7 +716,7 @@ export class FileTree {
     const result: TreeNode[] = [];
     const walk = (node: TreeNode): void => {
       result.push(node);
-      if (node.state === 'expanded' && node.children) {
+      if ((node.state === 'expanded' || node.unavailable) && node.children) {
         for (const child of node.children) {
           walk(child);
         }
@@ -990,7 +992,7 @@ export class FileTree {
       }
     }
 
-    if (node.state === 'expanded' && node.children) {
+    if ((node.state === 'expanded' || node.unavailable) && node.children) {
       for (const child of node.children) {
         this.rerenderVisible(child);
       }

@@ -272,9 +272,9 @@
 
           <p
             class="privacy-note"
-            data-i18n-zh="连接成功后会自动加入此浏览器的历史记录；密码使用当前浏览器配置的密钥加密，私钥不会保存。密钥缺失或不匹配时，密码将留空。"
-            data-i18n-en="Successful connections are added to this browser's history automatically; passwords are encrypted with a key held by this browser profile, while private keys are not saved. The password remains blank if the key is missing or does not match."
-          >连接成功后会自动加入此浏览器的历史记录；密码使用当前浏览器配置的密钥加密，私钥不会保存。密钥缺失或不匹配时，密码将留空。</p>
+            data-i18n-zh="连接成功后会自动加入历史记录；配置访问密码时，终端密码会通过访问密码派生的 AES-256-GCM 密钥加密并支持跨设备同步（未配置访问密码时仅保存在当前浏览器）；私钥不会保存。"
+            data-i18n-en="Successful connections are saved to history automatically; when an access password is configured, terminal passwords are encrypted with an AES-256-GCM key derived from it for cross-device sync (otherwise they stay local to this browser profile). Private keys are never saved."
+          >连接成功后会自动加入历史记录；配置访问密码时，终端密码会通过访问密码派生的 AES-256-GCM 密钥加密并支持跨设备同步（未配置访问密码时仅保存在当前浏览器）；私钥不会保存。</p>
         </aside>
 
         <main class="workspace">
