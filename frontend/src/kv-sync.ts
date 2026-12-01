@@ -69,11 +69,17 @@ function decodeBase64Url(value: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
-function createTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(timeoutMs);
+async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(input, init);
   }
-  return undefined;
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
 }
 
 /**
@@ -179,11 +185,10 @@ export function parseDecryptedSyncPayload(plaintext: string): {
  */
 export async function fetchRemoteSync(password: string): Promise<RemoteSyncFetchResult> {
   try {
-    const response = await fetch('/api/connections', {
+    const response = await fetchWithTimeout('/api/connections', {
       method: 'GET',
       headers: { ...buildAccessPasswordHeaders(password), Accept: 'application/json' },
-      signal: createTimeoutSignal(SYNC_TIMEOUT_MS),
-    });
+    }, SYNC_TIMEOUT_MS);
     if (response.status === 401) return { status: 'unauthorized' };
     if (!response.ok) return { status: 'error' };
     const payload = await response.json() as { blob?: string | null };
@@ -214,12 +219,11 @@ export async function pushRemoteSync(
     const blob = await encryptSyncBlob(serialized, password);
     const body = JSON.stringify({ blob });
     if (new TextEncoder().encode(body).length > MAX_REQUEST_BYTES) return 'error';
-    const response = await fetch('/api/connections', {
+    const response = await fetchWithTimeout('/api/connections', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...buildAccessPasswordHeaders(password) },
       body,
-      signal: createTimeoutSignal(SYNC_TIMEOUT_MS),
-    });
+    }, SYNC_TIMEOUT_MS);
     if (response.status === 401) return 'unauthorized';
     return response.ok ? 'ok' : 'error';
   } catch {

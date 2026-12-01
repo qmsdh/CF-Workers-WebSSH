@@ -2004,16 +2004,21 @@ function clearRememberedPassword(): void {
 
 /** Verifies a candidate password against the server. Distinguishes HTTP 401 from network/5xx errors. */
 async function verifyAccessPassword(password: string): Promise<VerifyPasswordOutcome> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), 8_000) : 0;
   try {
     const response = await fetch('/api/auth', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ password }),
+      signal: controller?.signal,
     });
     if (response.ok) return 'ok';
     return response.status === 401 ? 'invalid' : 'error';
   } catch {
     return 'error';
+  } finally {
+    if (timer) window.clearTimeout(timer);
   }
 }
 
@@ -2926,7 +2931,12 @@ if (storedTheme === 'light' || storedTheme === 'dark') document.documentElement.
 async function initialize(): Promise<void> {
   applyLanguage(currentLanguage);
   await ensureAccessPassword();
-  profiles = await loadProfiles();
+  // Reveal the app immediately using locally cached profiles so slow mobile
+  // networks, IndexedDB, or PBKDF2 key derivation during KV sync can never
+  // leave both #login-gate and #app hidden on a blank black screen.
+  profiles = loadCurrentProfiles();
+  deletedProfiles = readDeletedProfiles();
+  syncHostKeysFromProfiles(profiles);
   applyLanguage(currentLanguage);
   element<HTMLElement>('app').hidden = false;
   renderProfiles();
@@ -2944,6 +2954,10 @@ async function initialize(): Promise<void> {
     fitTerminal(false);
     if (shouldAutoConnect) void connect();
   });
+  void loadProfiles().then((syncedProfiles) => {
+    profiles = syncedProfiles;
+    renderProfiles();
+  }).catch(() => { /* Local profiles are already displayed. */ });
 }
 
 void initialize().catch(async () => {
@@ -2953,6 +2967,8 @@ void initialize().catch(async () => {
   applyLanguage(currentLanguage);
   await ensureAccessPassword();
   profiles = loadCurrentProfiles();
+  deletedProfiles = readDeletedProfiles();
+  syncHostKeysFromProfiles(profiles);
   applyLanguage(currentLanguage);
   element<HTMLElement>('app').hidden = false;
   renderProfiles();
